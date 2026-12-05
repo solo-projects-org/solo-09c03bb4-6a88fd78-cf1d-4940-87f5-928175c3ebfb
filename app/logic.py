@@ -1,4 +1,4 @@
-"""核心业务逻辑：CSV 解析、换表、隔离分类、合格摘录查询。"""
+"""核心业务逻辑：CSV 解析、换表、隔离分类、合格摘录查询、单期支持上限。"""
 import csv
 import io
 from datetime import datetime
@@ -349,3 +349,173 @@ def qualified_refs(conn, version_id):
     """
     result = classify(conn, version_id)
     return [t for t in result["training"] if t["status"] == "qualified"]
+
+
+# ---------------------------------------------------------------------------
+# 单期评测支持上限
+# ---------------------------------------------------------------------------
+
+def _page_key(p):
+    """底本页排序键：已知页在前按数值，缺页假设标识（影印版·页）在后。"""
+    if isinstance(p, str):
+        return (1, p)
+    return (0, p)
+
+
+def _max_matching(left, edges):
+    """二分图最大匹配（Kuhn 增广路）。
+
+    left 为可哈希的左侧节点集合（题号），edges 为邻接 dict：
+    左侧节点 -> 可用的右侧节点集合（底本页标识）。返回 (匹配数, 匹配)
+    匹配为 dict：左侧节点 -> 右侧节点。
+    """
+    adj = {u: sorted(edges.get(u, ()), key=_page_key) for u in left}  # 排序保证可复现
+    match_right = {}  # right -> left
+
+    def augment(u, seen):
+        for v in adj[u]:
+            if v in seen:
+                continue
+            seen.add(v)
+            prev = match_right.get(v)
+            if prev is None or augment(prev, seen):
+                match_right[v] = u
+                return True
+        return False
+
+    for u in sorted(left):
+        augment(u, set())
+
+    matched_left = {u: v for v, u in match_right.items()}
+    return len(matched_left), matched_left
+
+
+def _hall_violator(left, edges, match):
+    """从最大匹配未配到页的题出发，沿“题 -> 可用页 -> 该页当前配到的题”
+    的交替路收集可达节点（最大匹配上不存在增广路，所以搜索必然停止）。
+    返回 (题集合, 页集合)，其中 |页| < |题|，是一组 Hall 反例，可直接
+    作为“上界低于题数”时的题号与全部可用页清单。
+
+    match 为 _max_matching 返回值中的“题号 -> 页”映射。
+    """
+    matched_refs = set(match)
+    match_right = {v: u for u, v in match.items()}  # 页 -> 题
+    seen_left, seen_right = set(), set()
+    stack = [u for u in sorted(left) if u not in matched_refs]
+    while stack:
+        u = stack.pop()
+        if u in seen_left:
+            continue
+        seen_left.add(u)
+        for v in sorted(edges.get(u, ()), key=_page_key):
+            if v in seen_right:
+                continue
+            seen_right.add(v)
+            back = match_right.get(v)
+            if back is not None:
+                stack.append(back)
+    return seen_left, seen_right
+
+
+def issue_support_bound(conn, issue, version_id):
+    """计算某报期“最多有多少题能各凭一张不同的底本页作证”。
+
+    一题若有多个版本/引文，同题号合并，任一引用页都可用；每张底本页最多
+    支持一题——即在同一报期“题号—底本页”二分图上求最大匹配。
+
+    仅凭已知页：只用当前生效对照表能查到的底本页。一题引用多张影印页时，
+    其可用底本页是这些页的底本页集合（同一底本页去重）。
+
+    补齐对照上界：假定每个缺对照的影印页都指向一张与所有其他页（含其他
+    缺页）都不相同的新底本页。同一报期、同一影印版的同一缺对照页被多题
+    引用时仍只算同一张新底本页；不同影印版同一页号算不同影印页。
+
+    返回 dict:
+      issue, version_id,
+      eval_refs:   该期题号（评测引文编号去重，按首次出现顺序）
+      known_edges: {题号: 可用已知底本页列表}
+      known_match: 仅凭已知页最大匹配（题号 -> 底本页）
+      known_max:   仅凭已知页最多支持题数
+      bound:       补齐对照后的上界
+      bound_match: 上界匹配（题号 -> 底本页或 '影印版·影印页' 新页标识）
+      gap:         上界匹配中未配到页的题号
+      missing:     {题号: 缺对照影印页标识列表}
+      witnesses:   {题号: 全部可用页}（已知底本页 + 缺页假设的新底本页）
+      limitation:  上界低于题数时为 {refs, pages, num_refs, num_pages}，
+                   给出 Hall 反例的一组题号及其全部可用页；否则为 None。
+    """
+    rows = conn.execute(
+        "SELECT * FROM entries WHERE kind = 'eval' AND issue = ? ORDER BY id",
+        (issue,),
+    ).fetchall()
+    if not rows:
+        raise ValueError("该报期没有评测引文")
+
+    mapping_rows = conn.execute(
+        "SELECT edition, facs_page, base_page FROM mapping_entries "
+        "WHERE version_id = ? AND issue = ?",
+        (version_id, issue),
+    ).fetchall() if version_id else []
+    facs_lookup = {(r["edition"], r["facs_page"]): r["base_page"] for r in mapping_rows}
+
+    eval_refs = list(dict.fromkeys(r["ref"] for r in rows))
+    known_edges = {ref: set() for ref in eval_refs}
+    missing_by_ref = {}
+    for r in rows:
+        for p in _page_range(r["page_start"], r["page_end"]):
+            base = facs_lookup.get((r["edition"], p))
+            if base is None:
+                missing_by_ref.setdefault(r["ref"], set()).add((r["edition"], p))
+            else:
+                known_edges[r["ref"]].add(base)
+
+    known_max, known_match = _max_matching(eval_refs, known_edges)
+
+    # 补齐对照上界：每个缺对照影印页假设对应一张全新底本页；同一
+    # (影印版, 影印页) 被多题引用时仍只算一页。多缺页题可任取其一，
+    # 最大匹配自动为每道能配到的题选一张。
+    bound_edges = {}
+    for ref in eval_refs:
+        extra = {("%s·%d" % (edition, page)) for edition, page in sorted(
+            missing_by_ref.get(ref, set()))}
+        bound_edges[ref] = known_edges[ref] | extra
+    bound_max, bound_match = _max_matching(eval_refs, bound_edges)
+    gap = [ref for ref in eval_refs if ref not in bound_match]
+
+    # 题—页清单：每题全部可用页（已知底本页，加上缺对照页假设的新底本页）。
+    witnesses = {
+        ref: sorted(known_edges[ref])
+        + [("%s·%d" % (e, p)) for e, p in sorted(missing_by_ref.get(ref, set()))]
+        for ref in eval_refs
+    }
+    # 上界低于题数时：“给出一组题号和这些题能用的全部页，页数须少于题数”。
+    # 上界算法有题未配到页，从这些题出发沿交替路求一个 Hall 反例集合：
+    # 该组题的可用页并集必定少于组内题数。
+    limitation = None
+    if bound_max < len(eval_refs):
+        group, _ = _hall_violator(eval_refs, bound_edges, bound_match)
+        if group:
+            group_pages = set()
+            for ref in group:
+                group_pages.update(witnesses[ref])
+            limitation = dict(
+                refs=sorted(group),
+                pages=sorted(group_pages, key=_page_key),
+                num_refs=len(group),
+                num_pages=len(group_pages),
+            )
+
+    return dict(
+        issue=issue,
+        version_id=version_id,
+        eval_refs=eval_refs,
+        known_edges={ref: sorted(known_edges[ref]) for ref in eval_refs},
+        known_match=known_match,
+        known_max=known_max,
+        bound=bound_max,
+        bound_match=bound_match,
+        gap=gap,
+        missing={ref: sorted("%s·%d" % (e, p) for e, p in missing_by_ref.get(ref, set())) for ref in eval_refs},
+        witnesses=witnesses,
+        limitation=limitation,
+    )

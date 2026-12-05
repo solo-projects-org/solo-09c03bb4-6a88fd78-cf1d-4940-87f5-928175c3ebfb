@@ -20,6 +20,7 @@ from .logic import (
     UploadError,
     classify,
     get_active_version_id,
+    issue_support_bound,
     parse_list_csv,
     parse_mapping_csv,
     qualified_refs,
@@ -44,6 +45,11 @@ SAMPLE_MAPPINGS = {
     "sample_mapping_v2.csv": "样例对照 v2（T002 解除隔离，T004 由待核转合格）",
     "sample_mapping_v3_conflict.csv": "样例对照 v3（含冲突，应整表退回）",
 }
+
+# 支持上限演示样例：争页、缺页、补齐对照
+SUPPORT_SAMPLE_EVAL = "sample_support_eval.csv"
+SUPPORT_SAMPLE_MAPPING = "sample_support_mapping.csv"
+SUPPORT_SAMPLE_FILLED = "sample_support_mapping_filled.csv"
 
 
 def _dashboard_data():
@@ -76,9 +82,48 @@ def _dashboard_data():
     )
 
 
+def _support_data(version_id, issue):
+    """单页“照片底本页最多支持多少题”查询；任何异常都转为提示，不影响页面。"""
+    conn = db.get_db()
+    out = dict(issue=issue, version_id=version_id, result=None, error=None, issues=[])
+    if version_id is None:
+        out["error"] = "尚无生效对照表，无法计算；请先上传或载入样例对照表。"
+        return out
+    # 可选报期：只列出确有评测引文的期
+    out["issues"] = [
+        r["issue"]
+        for r in conn.execute(
+            "SELECT DISTINCT issue FROM entries WHERE kind = 'eval' ORDER BY issue"
+        ).fetchall()
+    ]
+    if not issue:
+        out["issue"] = out["issues"][0] if out["issues"] else ""
+    if not out["issue"]:
+        out["error"] = "还没有评测引文，请先上传或载入样例。"
+        return out
+    try:
+        out["result"] = issue_support_bound(conn, out["issue"], version_id)
+    except Exception as exc:  # 防御：查询失败只提示，不打断看板
+        out["error"] = "查询失败：%s" % exc
+    return out
+
+
 @bp.route("/")
 def index():
-    return render_template("index.html", **_dashboard_data())
+    version_id = get_active_version_id(db.get_db())
+    return render_template(
+        "index.html", support=_support_data(version_id, None), **_dashboard_data()
+    )
+
+
+@bp.route("/support")
+def support():
+    """可选报期查询：仅凭已知页最多支持几题，以及补齐对照后的上界。"""
+    issue = (request.args.get("issue") or "").strip()
+    version_id = get_active_version_id(db.get_db())
+    return render_template(
+        "index.html", support=_support_data(version_id, issue), **_dashboard_data()
+    )
 
 
 def _read_upload(field):
@@ -203,6 +248,63 @@ def load_samples():
             "ok",
         )
     return redirect(url_for("main.index"))
+
+
+@bp.route("/samples/support", methods=["POST"])
+def load_support_samples():
+    """载入支持上限演示：评测引文 + 一张含缺页的对照表。
+
+    1938-01 的 E201/E202 共用底本 301、E203/E204 都缺同一影印页 5，
+    因而有多题争页且上界低于题数；1936-02 的 E005 缺页使该期暂停供数，
+    但上限查询照常可用。
+    """
+    try:
+        with open(os.path.join(SAMPLE_DIR, SUPPORT_SAMPLE_EVAL), "rb") as fh:
+            evals = parse_list_csv(fh.read())
+        with open(os.path.join(SAMPLE_DIR, SUPPORT_SAMPLE_MAPPING), "rb") as fh:
+            mapping = parse_mapping_csv(fh.read())
+        conn = db.get_db()
+        conn.execute("BEGIN")
+        replace_entries(conn, "eval", evals)
+        conn.commit()
+        version_id, reason = swap_mapping(
+            conn, mapping, note="支持上限样例（含缺页）"
+        )
+    except (OSError, UploadError) as exc:
+        db.get_db().rollback()
+        flash("支持上限样例载入失败：%s" % exc, "error")
+        return redirect(url_for("main.support"))
+    except Exception as exc:
+        db.get_db().rollback()
+        flash("支持上限样例载入失败：%s" % exc, "error")
+        return redirect(url_for("main.support"))
+    if reason:
+        flash("支持上限样例对照表冲突：%s" % reason, "error")
+    else:
+        flash(
+            "支持上限样例已载入：评测引文 %d 条、对照版本 #%d。"
+            % (len(evals), version_id),
+            "ok",
+        )
+    return redirect(url_for("main.support"))
+
+
+@bp.route("/samples/support/fill", methods=["POST"])
+def fill_support_mapping():
+    """补齐对照：换成没有缺页的对照表（供对照“补齐后上界”）。"""
+    try:
+        with open(os.path.join(SAMPLE_DIR, SUPPORT_SAMPLE_FILLED), "rb") as fh:
+            mapping = parse_mapping_csv(fh.read())
+        conn = db.get_db()
+        version_id, reason = swap_mapping(conn, mapping, note="支持上限样例（补齐对照）")
+    except (OSError, UploadError) as exc:
+        flash("补齐对照失败：%s" % exc, "error")
+        return redirect(url_for("main.support"))
+    if reason:
+        flash("补齐对照被退回：%s" % reason, "error")
+    else:
+        flash("对照已补齐，新生效版本 #%d。" % version_id, "ok")
+    return redirect(url_for("main.support"))
 
 
 @bp.route("/reset", methods=["POST"])

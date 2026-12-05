@@ -199,6 +199,71 @@ def main():
     # 恢复样例数据，保证页面演示可用
     client.post("/samples/load", follow_redirects=True)
 
+
+    print("== 9. 单期支持上限（争页、缺页、补齐对照）==")
+    r = client.post("/samples/support", follow_redirects=True)
+    check("支持上限样例载入成功", "支持上限样例已载入" in body(r))
+    with app.app_context():
+        from app.db import get_db
+        from app.logic import get_active_version_id, issue_support_bound
+        conn = get_db()
+        vid = get_active_version_id(conn)
+        # 1937-01：E101 单页已知 102；E102 有两版引文，甲编 3 页已知 102、乙编 8 页缺对照。
+        # 仅凭已知页：都只有 102 -> 最多 1 题；补齐后 E102 可用新页 -> 2 题。
+        r937 = issue_support_bound(conn, "1937-01", vid)
+        check("1937-01 已知页最多 1 题", r937["known_max"] == 1, str(r937["known_max"]))
+        check("1937-01 补齐后上界 2 题", r937["bound"] == 2, str(r937["bound"]))
+        check("1937-01 不触发不足清单", r937["limitation"] is None)
+        # 1936-02：该期因 E005 缺对照而暂停供数，但上限查询照常可用
+        r936 = issue_support_bound(conn, "1936-02", vid)
+        check("1936-02 暂停期仍可算上限（已知 1 / 补齐 2）",
+              r936["known_max"] == 1 and r936["bound"] == 2, str(r936))
+        # 1938-01：E201/E202 共用已知底本 301；E203/E204 都缺同一影印页 5。
+        # 已知最多 1 题；补齐后 301 + 新页 5 = 2 台上限，低于题数 4，须给出清单
+        r938 = issue_support_bound(conn, "1938-01", vid)
+        check("1938-01 已知页最多 1 题", r938["known_max"] == 1, str(r938["known_max"]))
+        check("1938-01 补齐后上界 2 题", r938["bound"] == 2, str(r938["bound"]))
+        lim = r938["limitation"]
+        check("1938-01 上界低于题数时给出题号与页清单", bool(lim))
+        if lim:
+            check("清单页数少于题数", lim["num_pages"] < lim["num_refs"], str(lim))
+            check("清单含全部 4 题", lim["refs"] == ["E201", "E202", "E203", "E204"],
+                  str(lim["refs"]))
+            check("清单含已知 301 与缺页 甲编·5", lim["pages"] == [301, "甲编·5"],
+                  str(lim["pages"]))
+    html = body(client.get("/support?issue=1938-01"))
+    check("查询页选中报期并展示上限", "仅凭已知底本页最多支持：<strong>1</strong>" in html
+          and "补齐对照后上界：<strong>2</strong>" in html)
+    check("查询页列出不足清单", "2 页 &lt; 4 题 ✓" in html and "底本页 301" in html)
+    check("查询页列出争页题号", "E201、E202、E203、E204" in html)
+    # 未知报期只提示，不影响看板
+    html = body(client.get("/support?issue=NOPE"))
+    check("未知报期给出提示而非 500", "该报期没有评测引文" in html)
+    r = client.post("/samples/support/fill", follow_redirects=True)
+    check("补齐对照成功", "对照已补齐" in body(r))
+    with app.app_context():
+        from app.db import get_db
+        from app.logic import classify, get_active_version_id
+        conn = get_db()
+        vid = get_active_version_id(conn)
+        r938b = issue_support_bound(conn, "1938-01", vid)
+        check("补齐后 1938-01 已知页最多 3 题", r938b["known_max"] == 3, str(r938b["known_max"]))
+        check("补齐后上界仍低于题数并给出清单",
+              r938b["bound"] == 3 and r938b["limitation"], str(r938b))
+        check("补齐后清单为最小的争页组 E203/E204 与页 305",
+              r938b["limitation"]["refs"] == ["E203", "E204"]
+              and r938b["limitation"]["pages"] == [305]
+              and r938b["limitation"]["num_pages"] < r938b["limitation"]["num_refs"],
+              str(r938b["limitation"]))
+        r937b = issue_support_bound(conn, "1937-01", vid)
+        check("补齐后 1937-01 两题各得其页", r937b["bound"] == 2 and r937b["known_max"] == 2,
+              str(r937b))
+        check("补齐后无缺页", all(not v for v in r937b["missing"].values()))
+    # 同一已提交状态重复查询结果稳定（不依赖本次请求的临时数据）
+    h1 = body(client.get("/support?issue=1937-01"))
+    h2 = body(client.get("/support?issue=1937-01"))
+    check("两次查询结果一致", h1 == h2)
+
     print("\n结果：%d 通过，%d 失败" % (PASS, FAIL))
     sys.exit(1 if FAIL else 0)
 

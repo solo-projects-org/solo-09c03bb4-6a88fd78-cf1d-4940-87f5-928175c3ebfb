@@ -201,5 +201,79 @@
   {% else %}
   <p class="muted">有生效对照表后才能下载。</p>
   {% endif %}
+
+  <h2>7. 单期支持上限（影印底本页）</h2>
+  <p class="muted">
+    一题可用任一张引用页；每张底本页最多支持一题。先算仅凭已知对照页最多支持几题，
+    再算“每个缺对照影印页都对应一张新底本页”时的上界（同一缺页被多题引用仍只算一页）。
+    计算始终使用当前生效对照表与已提交的清单，与训练供数是否暂停无关。
+  </p>
+  <form method="get" action="{{ url_for('main.support') }}">
+    <label for="issue">报期：</label>
+    <select id="issue" name="issue" style="font-size:13px;padding:4px 6px;">
+      {% for it in support.issues %}
+      <option value="{{ it }}" {{ 'selected' if it == support.issue else '' }}>{{ it }}</option>
+      {% endfor %}
+    </select>
+    <button class="primary" type="submit">查询</button>
+    <span class="muted">当前生效对照：{% if support.version_id %}#{{ support.version_id }}{% else %}—{% endif %}</span>
+  </form>
+  <p>
+    <form class="inline" method="post" action="{{ url_for('main.load_support_samples') }}">
+      <button type="submit">载入支持上限样例（争页 + 缺页）</button>
+    </form>
+    <form class="inline" method="post" action="{{ url_for('main.fill_support_mapping') }}">
+      <button type="submit">补齐对照（换无缺页的对照表）</button>
+    </form>
+    <span class="muted">样例含 1937-01 / 1938-01；1938-01 有 E201/E202 与 E203/E204 争页，上界低于题数。</span>
+  </p>
+
+  {% if support.error %}
+    <div class="flash error">{{ support.error }}</div>
+  {% elif support.result %}
+    {% set r = support.result %}
+    <div class="card" style="margin-top:12px;">
+      <h3>报期 {{ r.issue }}：共 {{ r.eval_refs | length }} 题（对照 #{{ r.version_id }}）</h3>
+      <p>仅凭已知底本页最多支持：<strong>{{ r.known_max }}</strong> 题；
+         补齐对照后上界：<strong>{{ r.bound }}</strong> 题。</p>
+      <table>
+        <tr><th>题号</th><th>已知底本页</th><th>缺对照影印页</th><th>上界配到页</th></tr>
+        {% for ref in r.eval_refs %}
+        <tr>
+          <td>{{ ref }}</td>
+          <td>{{ r.known_edges[ref] | join('、') if r.known_edges[ref] else '—' }}</td>
+          <td>{{ r.missing[ref] | join('、') if r.missing[ref] else '—' }}</td>
+          <td>
+            {% set p = r.bound_match.get(ref) %}
+            {% if p is string %}<em>{{ p }}（缺页新底本页）</em>
+            {% elif p is not none %}{{ p }}{% else %}<span class="issue-paused">未配到</span>{% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+        {% if r.gap %}
+        <tr><td colspan="4" class="issue-paused">未配到页的题：{{ r.gap | join('、') }}</td></tr>
+        {% endif %}
+      </table>
+    </div>
+    {% if r.limitation %}
+    <div class="card" style="margin-top:12px;">
+      <h3>上界低于题数：{{ r.bound }} 题 &lt; {{ r.eval_refs | length }} 题</h3>
+      <p>题号（{{ r.limitation.refs | length }} 题）：<strong>{{ r.limitation.refs | join('、') }}</strong></p>
+      <p>这些题的全部可用页（共 {{ r.limitation.num_pages }} 页；校验：{{ r.limitation.num_pages }} 页 &lt; {{ r.limitation.num_refs }} 题 ✓）：</p>
+      <ul>
+        {% for p in r.limitation.pages %}
+        <li>
+          {% if p is string %}
+            影印页 {{ p }}（缺对照，新底本页；与已知底本页不重合）
+          {% else %}
+            底本页 {{ p }}
+          {% endif %}
+        </li>
+        {% endfor %}
+      </ul>
+      <p class="muted">说明：清单中的“影印页”是缺对照页，按题意假设指向一张与其他页都不重合的新底本页。</p>
+    </div>
+    {% endif %}
+  {% endif %}
 </body>
 </html>
